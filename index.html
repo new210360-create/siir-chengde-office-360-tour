@@ -432,19 +432,22 @@
     let editPinMode = false;
     let autoRotate = false;
 
-    // Camera angles (radians / degrees)
-    let yaw = 0, pitch = 0, fov = 75;
-    let targetYaw = 0, targetPitch = 0, targetFov = 75;
+    // Camera angles (radians / degrees) — 62° default architectural FOV avoids wide-angle stretching
+    const DEFAULT_FOV = 62;
+    let yaw = 0, pitch = 0, fov = DEFAULT_FOV;
+    let targetYaw = 0, targetPitch = 0, targetFov = DEFAULT_FOV;
     let isDragging = false, lastX = 0, lastY = 0;
 
     // =========================================================================
-    // 2. Pure WebGL Equirectangular 360° Renderer (with 2D Canvas fallback)
+    // 2. Pure WebGL Rectilinear 360° Renderer (with Rectilinear 2D fallback)
     // =========================================================================
     const canvas = document.getElementById("viewer");
     const gl = canvas.getContext("webgl", { antialias: true, preserveDrawingBuffer: false })
             || canvas.getContext("experimental-webgl", { antialias: true, preserveDrawingBuffer: false });
     const ctx2d = gl ? null : canvas.getContext("2d");
-    let current2dImg = null;
+    let src2dData = null, src2dW = 0, src2dH = 0;
+    let off2dCanvas = null, off2dCtx = null, off2dImgData = null, off2dU32 = null;
+    let last2dYaw = NaN, last2dPitch = NaN, last2dFov = NaN, last2dRes = 0, src2dDirty = false;
     let uYaw = null, uPitch = null, uFov = null, uAspect = null, texture = null;
 
     if (gl) {
@@ -529,9 +532,73 @@
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-      } else {
-        current2dImg = img;
+      } else if (ctx2d) {
+        const iw = img.naturalWidth || img.width;
+        const ih = img.naturalHeight || img.height;
+        const sw = Math.min(2048, iw);
+        const sh = Math.max(1, Math.round(ih * (sw / iw)));
+        const tmp = document.createElement("canvas");
+        tmp.width = sw;
+        tmp.height = sh;
+        const tctx = tmp.getContext("2d");
+        tctx.drawImage(img, 0, 0, sw, sh);
+        const id = tctx.getImageData(0, 0, sw, sh);
+        src2dData = new Uint32Array(id.data.buffer);
+        src2dW = sw;
+        src2dH = sh;
+        src2dDirty = true;
       }
+    }
+
+    function renderRectilinear2D(targetW) {
+      const cw = canvas.width, ch = canvas.height;
+      const rw = Math.min(cw, targetW);
+      const rh = Math.max(1, Math.round(rw * (ch / Math.max(1, cw))));
+      if (!off2dCanvas) {
+        off2dCanvas = document.createElement("canvas");
+        off2dCtx = off2dCanvas.getContext("2d");
+      }
+      if (off2dCanvas.width !== rw || off2dCanvas.height !== rh) {
+        off2dCanvas.width = rw;
+        off2dCanvas.height = rh;
+        off2dImgData = off2dCtx.createImageData(rw, rh);
+        off2dU32 = new Uint32Array(off2dImgData.data.buffer);
+      }
+      const aspect = rw / rh;
+      const halfH = Math.tan((fov * Math.PI) / 360);
+      const halfW = halfH * aspect;
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const invTwoPi = 1 / (2 * Math.PI);
+      const invPi = 1 / Math.PI;
+      const sw = src2dW, sh = src2dH, shMax = sh - 1;
+      const src = src2dData, dst = off2dU32;
+
+      let idx = 0;
+      for (let py = 0; py < rh; py++) {
+        const vy = (1 - ((py + 0.5) / rh) * 2) * halfH;
+        const vySqPlus1 = vy * vy + 1;
+        const dy1Base = vy * cp - sp;
+        const dz1Base = vy * sp + cp;
+        for (let px = 0; px < rw; px++) {
+          const vx = (((px + 0.5) / rw) * 2 - 1) * halfW;
+          const invLen = 1 / Math.sqrt(vx * vx + vySqPlus1);
+          const dx2 = vx * cy + dz1Base * sy;
+          const dz2 = -vx * sy + dz1Base * cy;
+          const dy2 = dy1Base * invLen;
+          const lon = Math.atan2(dx2, dz2);
+          const lat = Math.asin(dy2 > 1 ? 1 : (dy2 < -1 ? -1 : dy2));
+          let su = Math.floor((0.5 + lon * invTwoPi) * sw) % sw;
+          if (su < 0) su += sw;
+          let sv = Math.floor((0.5 - lat * invPi) * sh);
+          if (sv < 0) sv = 0; else if (sv > shMax) sv = shMax;
+          dst[idx++] = src[sv * sw + su];
+        }
+      }
+      off2dCtx.putImageData(off2dImgData, 0, 0);
+      ctx2d.imageSmoothingEnabled = true;
+      ctx2d.drawImage(off2dCanvas, 0, 0, cw, ch);
+      last2dYaw = yaw; last2dPitch = pitch; last2dFov = fov; last2dRes = rw; src2dDirty = false;
     }
 
     function resizeCanvas() {
@@ -542,6 +609,7 @@
         canvas.width = w;
         canvas.height = h;
         if (gl) gl.viewport(0, 0, w, h);
+        src2dDirty = true;
       }
     }
     window.addEventListener("resize", resizeCanvas);
@@ -561,21 +629,19 @@
         gl.uniform1f(uFov, fov);
         gl.uniform1f(uAspect, canvas.width / Math.max(1, canvas.height));
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      } else if (ctx2d && current2dImg) {
-        const cw = canvas.width, ch = canvas.height;
-        const iw = current2dImg.naturalWidth || current2dImg.width;
-        const ih = current2dImg.naturalHeight || current2dImg.height;
-        const scale = (ch / ih) * (180 / fov);
-        const drawW = iw * scale;
-        const drawH = ih * scale;
-        const normYaw = (((yaw / (2 * Math.PI)) % 1) + 1) % 1;
-        const centerX = cw * 0.5 - normYaw * drawW;
-        const centerY = ch * 0.5 - (0.5 - pitch / Math.PI) * drawH;
-        const clampedY = Math.min(0, Math.max(ch - drawH, centerY));
-        ctx2d.fillStyle = "#0b0f17";
-        ctx2d.fillRect(0, 0, cw, ch);
-        for (let offset = -1; offset <= 1; offset++) {
-          ctx2d.drawImage(current2dImg, centerX + offset * drawW, clampedY, drawW, drawH);
+      } else if (ctx2d && src2dData) {
+        const moving = isDragging || autoRotate ||
+          Math.abs(targetYaw - yaw) > 0.001 ||
+          Math.abs(targetPitch - pitch) > 0.001 ||
+          Math.abs(targetFov - fov) > 0.05;
+        const desiredW = moving ? 440 : 960;
+        const changed = src2dDirty ||
+          Math.abs(yaw - last2dYaw) > 0.0005 ||
+          Math.abs(pitch - last2dPitch) > 0.0005 ||
+          Math.abs(fov - last2dFov) > 0.02 ||
+          (!moving && last2dRes < Math.min(canvas.width, desiredW));
+        if (changed) {
+          renderRectilinear2D(desiredW);
         }
       }
 
@@ -616,7 +682,7 @@
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         if (pinchStartDist > 10) {
           const ratio = pinchStartDist / Math.max(10, dist);
-          targetFov = Math.max(32, Math.min(105, pinchStartFov * ratio));
+          targetFov = Math.max(30, Math.min(90, pinchStartFov * ratio));
         }
         return;
       }
@@ -648,7 +714,7 @@
       if (e.shiftKey || e.ctrlKey) {
         goRelative(e.deltaY > 0 ? 1 : -1);
       } else {
-        targetFov = Math.max(32, Math.min(105, targetFov + e.deltaY * 0.045));
+        targetFov = Math.max(30, Math.min(90, targetFov + e.deltaY * 0.045));
       }
     }, { passive: false });
 
@@ -674,7 +740,7 @@
     }, { passive: false });
     canvas.addEventListener("dblclick", () => {
       targetPitch = 0;
-      targetFov = 75;
+      targetFov = DEFAULT_FOV;
     });
 
     window.addEventListener("keydown", e => {
@@ -684,8 +750,8 @@
       else if (e.key === " ") { e.preventDefault(); toggleAutoRotate(); }
       else if (e.key === "m" || e.key === "M") toggleMapPanel();
       else if (e.key === "f" || e.key === "F") toggleFullscreen();
-      else if (e.key === "+" || e.key === "=") targetFov = Math.max(32, targetFov - 6);
-      else if (e.key === "-" || e.key === "_") targetFov = Math.min(105, targetFov + 6);
+      else if (e.key === "+" || e.key === "=") targetFov = Math.max(30, targetFov - 6);
+      else if (e.key === "-" || e.key === "_") targetFov = Math.min(90, targetFov + 6);
     });
 
     // =========================================================================
